@@ -1,0 +1,14 @@
+# Answers for: bash gentoo-install.sh --answers answers.conf
+# Passwords are SHA-512 crypt hashes, make one with:   openssl passwd -6
+GI_USER=myname
+GI_USER_HASH='$6$replace-me$...'
+# GI_ROOT_HASH='$6$...'          # optional, defaults to the user's password
+GI_HOSTNAME=gentoo
+GI_TIMEZONE=Europe/Athens
+GI_LOCALE=en_US.UTF-8
+GI_KEYMAP=us
+GI_DISK=/dev/nvme0n1             # WILL BE ERASED
+GI_FS=btrfs                      # btrfs | ext4 | xfs
+GI_ANDROID=y                     # Android / dev build tools
+GI_AUTOLOGIN=n
+GI_CONFIRM=yes                   # skip the "type ERASE" prompt
