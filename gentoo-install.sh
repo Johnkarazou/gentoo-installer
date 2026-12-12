@@ -202,7 +202,7 @@ HW_VARS=(HW_FIRMWARE HW_NPROC HW_RAM_GB HW_CPU_VENDOR HW_CPU_MODEL HW_VIRT HW_GP
          HW_GPU_NVIDIA HW_GPU_VIRT HW_NVIDIA_GEN HW_WIFI_INTEL HW_LAPTOP HW_VIDEO_CARDS HW_JOBS HW_PKG_JOBS HW_HEAVY_JOBS
          GI_SWAP_GB)
 CFG_VARS=(GI_USER GI_USER_HASH GI_ROOT_HASH GI_HOSTNAME GI_TIMEZONE GI_LOCALE GI_KEYMAP GI_DISK GI_FS
-          GI_ANDROID GI_AUTOLOGIN GI_DESKTOP GI_THEME)
+          GI_ANDROID GI_AUTOLOGIN GI_DESKTOP GI_THEME GI_PROMPT)
 
 # =============================================================================================
 #                                   LIVE ISO SIDE
@@ -265,6 +265,35 @@ pick_theme() {
     if [ "$n" -eq 0 ]; then GI_THEME=none; else GI_THEME="${ids[$((n-1))]}"; fi
 }
 
+PROMPTS=(compact oneline twoline)
+prompt_example() {  # how the terminal looks after "cd Desktop" with each prompt style
+    case "$1" in
+        oneline) printf '     ~ ❯ cd Desktop\n\n     ~/Desktop ❯\n' ;;
+        compact) printf '     ~ ❯ cd Desktop\n     ~/Desktop ❯\n' ;;
+        twoline) printf '     ~\n     ❯ cd Desktop\n\n     ~/Desktop\n     ❯\n' ;;
+    esac
+}
+prompt_desc() { case "$1" in oneline) echo "one line" ;; compact) echo "one line, no empty line between commands" ;; twoline) echo "two lines (path above, starship default)" ;; esac; }
+pick_prompt() {
+    echo "Terminal prompt (zsh + starship):"
+    local i n; for i in "${!PROMPTS[@]}"; do printf '  %d) %s\n' $((i+1)) "$(prompt_desc "${PROMPTS[$i]}")"; prompt_example "${PROMPTS[$i]}"; done
+    while :; do
+        read -r -p "Choice [1]: " n </dev/tty; n="${n:-1}"
+        [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "${#PROMPTS[@]}" ] && break
+    done
+    GI_PROMPT="${PROMPTS[$((n-1))]}"
+}
+write_starship() {  # write_starship HOME: prompt style GI_PROMPT; never over a starship.toml that is not ours
+    local f="$1/.config/starship.toml"
+    [ -e "$f" ] && ! grep -q '^# gi: prompt' "$f" && return 0
+    mkdir -p "$1/.config"
+    case "${GI_PROMPT:-compact}" in
+        oneline) printf '# gi: prompt oneline\n[line_break]\ndisabled = true\n' > "$f" ;;
+        compact) printf '# gi: prompt compact\nadd_newline = false\n\n[line_break]\ndisabled = true\n' > "$f" ;;
+        *)       rm -f "$f" ;;   # twoline = starship's own default
+    esac
+}
+
 live_questions() {
     header "A few questions - after these, no more input is needed"
     ask GI_USER "Username" ""
@@ -281,6 +310,7 @@ live_questions() {
     case "${f:-1}" in 2) GI_FS=ext4 ;; 3) GI_FS=xfs ;; *) GI_FS=btrfs ;; esac
     pick_desktop
     pick_theme
+    pick_prompt
     GI_ANDROID=n; ask_yn "Install the Android / development build tools (adb, repo, kotlin, soong tmp)?" y && GI_ANDROID=y
     GI_AUTOLOGIN=n; ask_yn "Log in to the desktop automatically (no password at boot)?" n && GI_AUTOLOGIN=y
 }
@@ -293,7 +323,8 @@ live_load_answers() {
         [ -n "${!v:-}" ] || die "answers file: $v is missing"
     done
     GI_ROOT_HASH="${GI_ROOT_HASH:-$GI_USER_HASH}"; GI_ANDROID="${GI_ANDROID:-y}"; GI_AUTOLOGIN="${GI_AUTOLOGIN:-n}"
-    GI_DESKTOP="${GI_DESKTOP:-plasma}"; GI_THEME="${GI_THEME:-none}"
+    GI_DESKTOP="${GI_DESKTOP:-plasma}"; GI_THEME="${GI_THEME:-none}"; GI_PROMPT="${GI_PROMPT:-compact}"
+    [[ " ${PROMPTS[*]} " == *" $GI_PROMPT "* ]] || die "answers file: GI_PROMPT must be one of: ${PROMPTS[*]}"
     [[ " ${DESKTOPS[*]} " == *" $GI_DESKTOP "* ]] || die "answers file: GI_DESKTOP must be one of: ${DESKTOPS[*]}"
     [ "$GI_THEME" = none ] || [[ " $(theme_ids_for "$GI_DESKTOP") " == *" $GI_THEME "* ]] \
         || die "answers file: GI_THEME for $GI_DESKTOP must be none or one of: $(theme_ids_for "$GI_DESKTOP")"
@@ -315,6 +346,7 @@ live_summary_confirm() {
   Build parallelism: make -j$HW_JOBS, $HW_PKG_JOBS packages at once
   Flags            : -march=native -O3 -flto -fgraphite (automatic fallback per package)
   Desktop          : $(desktop_desc "$GI_DESKTOP" | sed 's/  */ /g')
+  Prompt           : $(prompt_desc "${GI_PROMPT:-compact}")
   Theme            : $GI_THEME   (OpenRC, ~amd64, autologin=$GI_AUTOLOGIN, Android tools=$GI_ANDROID)
 EOF
     [ "${GI_CONFIRM:-}" = yes ] && return 0
@@ -1353,6 +1385,7 @@ for f in /usr/share/zsh/site-functions/zsh-autosuggestions.zsh \
     [ -f "$f" ] && source "$f"
 done
 command -v starship >/dev/null && eval "$(starship init zsh)"
+[[ -o interactive && -t 1 ]] && command -v fastfetch >/dev/null && fastfetch   # system info at every new terminal
 EOF
 }
 
@@ -1375,6 +1408,7 @@ c_user() {
             || warn "could not clone zsh-autosuggestions (no problem, zsh works without it)"
         usermod -s /bin/zsh root
         write_zshrc "/home/$GI_USER/.zshrc"; write_zshrc /root/.zshrc
+        write_starship "/home/$GI_USER"; write_starship /root
     fi
     chown -R "$GI_USER:$GI_USER" "/home/$GI_USER"; chmod 700 "/home/$GI_USER"
 }

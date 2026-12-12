@@ -11,4 +11,6 @@ GI_DISK=/dev/nvme0n1             # WILL BE ERASED
 GI_FS=btrfs                      # btrfs | ext4 | xfs
 GI_ANDROID=y                     # Android / dev build tools
 GI_AUTOLOGIN=n
+# terminal prompt: compact | oneline | twoline
+GI_PROMPT=compact
 GI_CONFIRM=yes                   # skip the "type ERASE" prompt
