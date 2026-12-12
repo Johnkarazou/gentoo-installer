@@ -631,7 +631,7 @@ PKG_DE_LABWC=(gui-wm/labwc gui-apps/waybar gui-apps/wofi gui-apps/mako gui-apps/
     gui-apps/tuigreet gui-libs/xdg-desktop-portal-wlr gnome-extra/polkit-gnome gnome-extra/nm-applet net-wireless/blueman
     media-sound/pavucontrol x11-base/xwayland gnome-base/gnome-keyring sys-block/gparted)
 
-PKG_ADMIN=(app-admin/sysklogd sys-apps/mlocate sys-apps/usbutils sys-apps/ethtool sys-apps/hdparm sys-process/lsof
+PKG_ADMIN=(app-admin/sysklogd net-misc/chrony sys-apps/mlocate sys-apps/usbutils sys-apps/ethtool sys-apps/hdparm sys-process/lsof
     dev-debug/strace net-analyzer/tcpdump sys-process/htop sys-apps/dmidecode sys-apps/smartmontools sys-process/bottom
     sys-apps/nvme-cli sys-fs/lvm2 sys-fs/xfsprogs sys-fs/exfatprogs sys-fs/dosfstools sys-fs/ntfs3g sys-fs/jfsutils
     sys-fs/nilfs-utils sys-fs/reiserfsprogs sys-fs/squashfs-tools sys-fs/udftools sys-fs/mtools net-fs/nfs-utils sys-fs/mdadm
@@ -1701,10 +1701,20 @@ c_cleanup() {
 c_services() {
     local s rl
     for s in elogind:boot dbus:default display-manager:default NetworkManager:default bluetooth:default cupsd:default \
-             power-profiles-daemon:default sysklogd:default zram-init:boot preload:default cronie:default local:default; do
+             power-profiles-daemon:default sysklogd:default zram-init:boot preload:default cronie:default chronyd:default local:default; do
         rl="${s#*:}"; s="${s%%:*}"
         [ -x "/etc/init.d/$s" ] && rc-update add "$s" "$rl" >/dev/null 2>&1 && ok "service $s ($rl)"
     done
+    # clock: chrony keeps system time on NTP and (rtcsync) the hardware clock in UTC; without it a
+    # hardware clock left in local time by another OS stays hours off forever
+    local cf=/etc/chrony/chrony.conf
+    if [ -f "$cf" ]; then
+        grep -qE '^(pool|server) ' "$cf" || echo 'pool 2.gentoo.pool.ntp.org iburst' >> "$cf"
+        grep -q '^makestep' "$cf" || echo 'makestep 1.0 3' >> "$cf"
+        grep -q '^rtcsync' "$cf" || echo 'rtcsync' >> "$cf"
+    fi
+    sed -i 's/^clock=.*/clock="UTC"/' /etc/conf.d/hwclock 2>/dev/null
+    hwclock --systohc --utc >/dev/null 2>&1 && ok "hardware clock set (UTC)"
     # NetworkManager owns the network: no stray dhcpcd from the ISO-style setup
     rc-update del dhcpcd default >/dev/null 2>&1 || true
     return 0
