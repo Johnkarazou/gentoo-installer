@@ -12,7 +12,7 @@
 #   chroot   : sync -> profile -> safe flags -> GCC (lto+graphite) -> hardcore flags -> toolchain bits
 #              -> git sync -> glibc/libxcrypt -> full @world rebuild with hardcore flags -> dev tools
 #              -> kernel (gentoo-kernel, -march=native) + GRUB -> system config -> desktop of your choice
-#                 (KDE Plasma, GNOME, XFCE, MATE or labwc) -> package groups -> zram/sysctl -> user
+#                 (KDE Plasma, GNOME, XFCE, MATE or labwc) -> package groups -> zram/sysctl -> user -> ccache
 #              -> login screen -> optional theme -> services -> cleanup
 #   live ISO : fstab -> unmount -> "Gentoo installation is done, please reboot!"
 #
@@ -1512,6 +1512,49 @@ EOF
     return 0
 }
 
+c_ccache() {     # one shared ccache for every build of the user (host shells + rootless podman); emerge stays without it
+    local home="/home/$GI_USER" w="" d
+    for d in /usr/lib/ccache/bin /usr/lib64/ccache /usr/lib/ccache; do [ -x "$d/gcc" ] && { w=$d; break; }; done
+    [ -n "$w" ] || { warn "ccache: no compiler wrappers found, skipped"; return 0; }
+    # every login shell of a normal user (bash, zsh, the desktop session) gets the wrappers first in PATH;
+    # root is left alone and portage builds its own PATH anyway
+    cat > /etc/profile.d/ccache.sh <<EOF
+# gi: ccache compiler wrappers first in PATH for normal users
+if [ "\$(id -u)" -ne 0 ]; then case ":\$PATH:" in *":$w:"*) ;; *) PATH="$w:\$PATH"; export PATH ;; esac; fi
+EOF
+    # size: 15% of the home filesystem, between 5G and 150G; reflink results only where the fs can clone
+    local fsg fst max clone=false
+    fsg=$(df -B1G --output=size "$home" 2>/dev/null | tail -1 | tr -d ' '); [[ "$fsg" =~ ^[0-9]+$ ]] || fsg=100
+    max=$(( fsg * 15 / 100 )); [ "$max" -lt 5 ] && max=5; [ "$max" -gt 150 ] && max=150
+    fst=$(stat -f -c %T "$home" 2>/dev/null); case "$fst" in btrfs|xfs) clone=true ;; esac
+    mkdir -p "$home/.cache/ccache" "$home/.config/ccache"
+    cat > "$home/.cache/ccache/ccache.conf" <<EOF
+# gi: one shared ccache for every build of $GI_USER (host + podman containers)
+max_size = ${max}G
+# $fst: store/fetch results by reflink (implies no ccache compression; btrfs compresses itself)
+file_clone = $clone
+# build trees that rebuild their own cross toolchain (OpenWrt...): match compilers by version+configure line
+compiler_check = %compiler% -v
+hash_dir = false
+base_dir = $home
+absolute_paths_in_stderr = true
+sloppiness = include_file_mtime,include_file_ctime,locale
+EOF
+    ln -sfn "$home/.cache/ccache/ccache.conf" "$home/.config/ccache/ccache.conf"
+    # rootless podman (if installed): same cache in every container, OpenWrt trees via /work/.ccache
+    local cc="$home/.config/containers/containers.conf"
+    if command -v podman >/dev/null 2>&1; then
+        if [ ! -e "$cc" ] || grep -q '^# gi: ccache' "$cc"; then
+            mkdir -p "${cc%/*}"
+            printf '# gi: ccache in every rootless container\n[containers]\nenv = ["CCACHE_DIR=/ccache", "CONFIG_CCACHE=y"]\nvolumes = ["%s:/ccache:z", "%s:/work/.ccache:z"]\n' \
+                "$home/.cache/ccache" "$home/.cache/ccache" > "$cc"
+        else warn "ccache: $cc exists and is not ours, containers left as they are"; fi
+    fi
+    chown -R "$GI_USER:$GI_USER" "$home/.cache" "$home/.config"
+    su - "$GI_USER" -c 'ccache -p >/dev/null' || { warn "ccache: config rejected by ccache"; return 1; }
+    ok "ccache: wrappers $w, max ${max}G, file_clone=$clone ($fst)"
+}
+
 c_themes() {
     [ "${GI_THEME:-none}" = none ] && return 0
     local -a pk; read -r -a pk <<<"$(theme_pkgs "$GI_THEME") dev-vcs/git dev-lang/sassc"
@@ -1738,6 +1781,7 @@ chroot_main() {
     run_step swap-zram      c_swapzram
     run_step android        c_android
     run_step user           c_user
+    run_step ccache         c_ccache
     run_step login          c_login
     run_step themes         c_themes
     run_step cleanup        c_cleanup
