@@ -11,8 +11,9 @@
 #   live ISO : questions -> hardware detection -> partition/format -> swap -> stage3 (signature checked)
 #   chroot   : sync -> profile -> safe flags -> GCC (lto+graphite) -> hardcore flags -> toolchain bits
 #              -> git sync -> glibc/libxcrypt -> full @world rebuild with hardcore flags -> dev tools
-#              -> kernel (gentoo-kernel, -march=native) + GRUB -> system config -> KDE Plasma desktop
-#              -> package groups -> zram/sysctl -> user -> SDDM -> services -> cleanup
+#              -> kernel (gentoo-kernel, -march=native) + GRUB -> system config -> desktop of your choice
+#                 (KDE Plasma, GNOME, XFCE, MATE or labwc) -> package groups -> zram/sysctl -> user
+#              -> login screen -> optional theme -> services -> cleanup
 #   live ISO : fstab -> unmount -> "Gentoo installation is done, please reboot!"
 #
 # Every step is checkpointed on the target disk: if anything stops it (power cut, Ctrl+C, a failure it
@@ -20,7 +21,7 @@
 #
 # Builds use the hardcore flags (-march=native -O3 -flto -fgraphite). A package that fails with them is
 # rebuilt automatically with a lighter tier (no LTO, then -O2); the tier that worked is recorded in
-# /etc/portage/package.env so future updates use it too.
+# /etc/portage/package.env for that version only: the next version is tried hardcore again.
 #
 # Options:
 #   --answers FILE   take the answers from FILE (KEY=VALUE, see answers.example) instead of asking
@@ -28,6 +29,7 @@
 #   --update         (installed system, also as 'gentoo-update') sync + update @world with the same automatic
 #                    flag fallback; a new version of a package that needed a lighter tier is tried hardcore again
 #   --flags-report [--root DIR] [--html FILE]   proof of the flags every installed package was really built with
+#   --themes         (installed system) install / refresh the chosen theme now (gentoo-update does it too)
 #   --no-tmux        do not wrap the run in a tmux session
 #   --chroot         (internal) second half, runs inside the new system
 #   --validate       (development) check configs + resolve every package set inside a Gentoo container
@@ -36,9 +38,27 @@ set -uo pipefail
 
 GI_VERSION="2.0.0"
 GI_SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+# how to re-run me: the official minimal ISO logs in as root, the LiveGUI ISO as user "gentoo" (needs sudo)
+GI_SUDO=""; { [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != root ]; } || [ "$EUID" -ne 0 ] && GI_SUDO="sudo "
 GI_TARGET="/mnt/gentoo"
 GI_DIR="/var/lib/gentoo-autoinstall"          # inside the new system
-GI_PROFILE="default/linux/amd64/23.0/desktop/plasma"
+DESKTOPS=(plasma gnome xfce mate labwc)
+profile_for() {     # Gentoo profile per desktop: Plasma and GNOME have their own, the others use plain desktop
+    case "$1" in
+        plasma) echo default/linux/amd64/23.0/desktop/plasma ;;
+        gnome)  echo default/linux/amd64/23.0/desktop/gnome ;;
+        *)      echo default/linux/amd64/23.0/desktop ;;
+    esac
+}
+desktop_desc() {
+    case "$1" in
+        plasma) echo "KDE Plasma - full featured, heaviest (Wayland, SDDM)" ;;
+        gnome)  echo "GNOME      - modern and simple, no KDE at all (Wayland, GDM)" ;;
+        xfce)   echo "XFCE       - light and very customizable (X11, LightDM)" ;;
+        mate)   echo "MATE       - light and classic (X11, LightDM)" ;;
+        labwc)  echo "labwc      - lightest: Wayland window manager + panel, preconfigured (greetd)" ;;
+    esac
+}
 GI_STAGE3_FLAVOR="desktop-openrc"
 GI_AUTOBUILDS="https://distfiles.gentoo.org/releases/amd64/autobuilds"
 GI_MIN_DISK_GB=60
@@ -62,7 +82,7 @@ die() {
     printf '  The installation stopped. Nothing is lost: every finished step is saved.\n'
     printf '  Logs: %s\n' "${GI_LOGROOT:-$GI_DIR/logs}"
     printf '  Fix the cause (or just retry if it was the network) and run the same command again:\n'
-    printf '      bash %s\n' "${GI_ORIG_SELF:-$GI_SELF}"
+    printf '      %sbash %s\n' "$GI_SUDO" "${GI_ORIG_SELF:-$GI_SELF}"
     printf '%s\n' "$c_off"
     exit 1
 }
@@ -182,14 +202,14 @@ HW_VARS=(HW_FIRMWARE HW_NPROC HW_RAM_GB HW_CPU_VENDOR HW_CPU_MODEL HW_VIRT HW_GP
          HW_GPU_NVIDIA HW_GPU_VIRT HW_NVIDIA_GEN HW_WIFI_INTEL HW_LAPTOP HW_VIDEO_CARDS HW_JOBS HW_PKG_JOBS HW_HEAVY_JOBS
          GI_SWAP_GB)
 CFG_VARS=(GI_USER GI_USER_HASH GI_ROOT_HASH GI_HOSTNAME GI_TIMEZONE GI_LOCALE GI_KEYMAP GI_DISK GI_FS
-          GI_ANDROID GI_AUTOLOGIN)
+          GI_ANDROID GI_AUTOLOGIN GI_DESKTOP GI_THEME)
 
 # =============================================================================================
 #                                   LIVE ISO SIDE
 # =============================================================================================
 live_preflight() {
     header "Pre-flight checks"
-    [ "$EUID" -eq 0 ] || die "Run me as root (the Gentoo ISO already logs you in as root)."
+    [ "$EUID" -eq 0 ] || die "Run me as root: sudo bash $GI_SELF"
     [ "$(uname -m)" = x86_64 ] || die "This installer is for amd64 (x86_64) machines only."
     local t
     for t in sgdisk partprobe wipefs mkfs.fat mkfs.btrfs mkfs.ext4 mkfs.xfs lsblk blkid lspci curl gpg openssl tar xz sha512sum arch-chroot udevadm; do
@@ -223,6 +243,28 @@ pick_disk() {
     GI_DISK="$(echo "${DISKS[$((n-1))]}" | awk '{print $1}')"
 }
 
+pick_desktop() {
+    echo "Desktop:"
+    local i n; for i in "${!DESKTOPS[@]}"; do printf '  %d) %s\n' $((i+1)) "$(desktop_desc "${DESKTOPS[$i]}")"; done
+    while :; do
+        read -r -p "Choice [1]: " n </dev/tty; n="${n:-1}"
+        [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "${#DESKTOPS[@]}" ] && break
+    done
+    GI_DESKTOP="${DESKTOPS[$((n-1))]}"
+}
+
+pick_theme() {
+    local ids; read -r -a ids <<<"$(theme_ids_for "$GI_DESKTOP")"
+    echo "Theme (optional, open the link on your phone to see it):"
+    echo "  0) none - keep the desktop's own look"
+    local i n; for i in "${!ids[@]}"; do printf '  %d) %s\n     %s\n' $((i+1)) "$(theme_desc "${ids[$i]}")" "$(theme_url "${ids[$i]}" "$GI_DESKTOP")"; done
+    while :; do
+        read -r -p "Choice [0]: " n </dev/tty; n="${n:-0}"
+        [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -le "${#ids[@]}" ] && break
+    done
+    if [ "$n" -eq 0 ]; then GI_THEME=none; else GI_THEME="${ids[$((n-1))]}"; fi
+}
+
 live_questions() {
     header "A few questions - after these, no more input is needed"
     ask GI_USER "Username" ""
@@ -237,6 +279,8 @@ live_questions() {
     echo "Root filesystem:  1) btrfs (default, as in the guide)  2) ext4  3) xfs"
     local f; read -r -p "Choice [1]: " f </dev/tty
     case "${f:-1}" in 2) GI_FS=ext4 ;; 3) GI_FS=xfs ;; *) GI_FS=btrfs ;; esac
+    pick_desktop
+    pick_theme
     GI_ANDROID=n; ask_yn "Install the Android / development build tools (adb, repo, kotlin, soong tmp)?" y && GI_ANDROID=y
     GI_AUTOLOGIN=n; ask_yn "Log in to the desktop automatically (no password at boot)?" n && GI_AUTOLOGIN=y
 }
@@ -249,6 +293,10 @@ live_load_answers() {
         [ -n "${!v:-}" ] || die "answers file: $v is missing"
     done
     GI_ROOT_HASH="${GI_ROOT_HASH:-$GI_USER_HASH}"; GI_ANDROID="${GI_ANDROID:-y}"; GI_AUTOLOGIN="${GI_AUTOLOGIN:-n}"
+    GI_DESKTOP="${GI_DESKTOP:-plasma}"; GI_THEME="${GI_THEME:-none}"
+    [[ " ${DESKTOPS[*]} " == *" $GI_DESKTOP "* ]] || die "answers file: GI_DESKTOP must be one of: ${DESKTOPS[*]}"
+    [ "$GI_THEME" = none ] || [[ " $(theme_ids_for "$GI_DESKTOP") " == *" $GI_THEME "* ]] \
+        || die "answers file: GI_THEME for $GI_DESKTOP must be none or one of: $(theme_ids_for "$GI_DESKTOP")"
     [ -b "$GI_DISK" ] || die "answers file: $GI_DISK is not a block device"
 }
 
@@ -266,7 +314,8 @@ live_summary_confirm() {
   Virtual machine  : $HW_VIRT
   Build parallelism: make -j$HW_JOBS, $HW_PKG_JOBS packages at once
   Flags            : -march=native -O3 -flto -fgraphite (automatic fallback per package)
-  Desktop          : KDE Plasma (OpenRC, ~amd64), SDDM, autologin=$GI_AUTOLOGIN, Android tools=$GI_ANDROID
+  Desktop          : $(desktop_desc "$GI_DESKTOP" | sed 's/  */ /g')
+  Theme            : $GI_THEME   (OpenRC, ~amd64, autologin=$GI_AUTOLOGIN, Android tools=$GI_ANDROID)
 EOF
     [ "${GI_CONFIRM:-}" = yes ] && return 0
     local c; read -r -p "Type ERASE to wipe $GI_DISK and start: " c </dev/tty
@@ -282,6 +331,9 @@ part_names() {  # sets GI_PART_BOOT GI_PART_ROOT from the real partition table (
 
 live_partition() {
     swapoff -a 2>/dev/null
+    # the tmux "log" window tails a log on the old target and keeps it busy: stop that tail
+    # (its loop sleeps 5 s, then follows the new install's log once it exists)
+    pkill -f "tail -n 40 -F $GI_TARGET" 2>/dev/null; sleep 1
     umount -R "$GI_TARGET" 2>/dev/null
     # anything from this disk still mounted?
     [ -n "$(lsblk -lnpo MOUNTPOINT "$GI_DISK" | tr -d '[:space:]')" ] && die "$GI_DISK is in use (mounted). Unmount it first."
@@ -529,25 +581,55 @@ PKG_DEVTOOLS=(dev-util/android-tools net-misc/aria2 sys-apps/bat net-misc/bridge
 PKG_FIRMWARE=(sys-firmware/alsa-firmware sys-kernel/dracut sys-kernel/installkernel sys-kernel/linux-firmware
     sys-firmware/sof-firmware sys-boot/plymouth)
 
-PKG_MTP=(gnome-base/gvfs media-libs/libmtp kde-apps/kio-extras)
+PKG_MTP=(gnome-base/gvfs media-libs/libmtp)
 
-PKG_DESKTOP=(app-admin/system-config-printer app-cdr/dolphin-plugins-mountiso app-crypt/gocryptfs app-misc/wayland-utils
-    app-text/pdfjam app-text/qpdf dev-debug/gdb dev-lang/mujs dev-lang/sassc dev-libs/gumbo dev-libs/libsass dev-libs/spdlog
-    dev-libs/xapian dev-python/dbus-python dev-python/psutil dev-python/pycups dev-python/pygdbmi dev-qt/qttools dev-qt/qtwayland
-    dev-qt/qtpositioning gui-apps/xwaylandvideobridge kde-apps/ark kde-apps/dolphin kde-apps/dolphin-plugins-common kde-apps/kate
-    kde-apps/kate-addons kde-apps/khelpcenter kde-apps/konsole kde-frameworks/bluez-qt kde-frameworks/ktexttemplate
+# Shared by every desktop: no KDE, no Qt
+PKG_GUI_COMMON=(app-admin/system-config-printer app-crypt/gocryptfs app-misc/wayland-utils app-text/pdfjam app-text/qpdf dev-debug/gdb
+    dev-lang/mujs dev-lang/sassc dev-libs/gumbo dev-libs/libsass dev-libs/spdlog dev-libs/xapian
+    dev-python/dbus-python dev-python/psutil dev-python/pycups dev-python/pygdbmi media-libs/libexif
+    net-mail/mailutils net-misc/socat net-print/cups-browsed net-print/cups-filters net-print/cups-meta
+    net-print/cups-pk-helper net-print/libcupsfilters net-print/libppd sys-apps/smartmontools
+    sys-apps/xdg-desktop-portal-gtk sys-auth/seatd sys-block/dust sys-fs/cryfs sys-fs/duf sys-fs/fuse
+    x11-misc/xsettingsd net-misc/networkmanager)
+
+# One list per desktop: the piece that makes it that desktop (session, panel, file manager, applets, login screen)
+PKG_DE_PLASMA=(app-cdr/dolphin-plugins-mountiso dev-qt/qttools dev-qt/qtwayland dev-qt/qtpositioning gui-apps/xwaylandvideobridge
+    kde-apps/ark kde-apps/dolphin kde-apps/dolphin-plugins-common kde-apps/kate kde-apps/kate-addons
+    kde-apps/khelpcenter kde-apps/konsole kde-frameworks/bluez-qt kde-frameworks/ktexttemplate
     kde-frameworks/modemmanager-qt kde-frameworks/networkmanager-qt kde-frameworks/purpose kde-misc/colord-kde
     kde-plasma/kdeplasma-addons kde-plasma/bluedevil kde-plasma/breeze-gtk kde-plasma/kde-cli-tools kde-plasma/kgamma
     kde-plasma/kde-gtk-config kde-plasma/kinfocenter kde-plasma/kmenuedit kde-plasma/kscreen kde-plasma/ksshaskpass
     kde-plasma/ksystemstats kde-plasma/kwallet-pam kde-plasma/kwrited kde-plasma/ocean-sound-theme
     kde-plasma/plasma-browser-integration kde-plasma/plasma-desktop kde-plasma/plasma-firewall kde-plasma/plasma-nm
     kde-plasma/plasma-pa kde-plasma/plasma-thunderbolt kde-plasma/plasma-workspace-wallpapers kde-plasma/plymouth-kcm
-    kde-plasma/powerdevil kde-plasma/print-manager kde-plasma/qqc2-breeze-style kde-plasma/sddm-kcm kde-plasma/spectacle
-    kde-plasma/systemsettings kde-plasma/xdg-desktop-portal-kde media-gfx/nomacs media-libs/pulseaudio-qt media-libs/libexif
-    net-mail/mailutils net-misc/socat net-print/cups-browsed net-print/cups-filters net-print/cups-meta net-print/cups-pk-helper
-    net-print/libcupsfilters net-print/libppd sys-apps/smartmontools sys-apps/xdg-desktop-portal-gtk sys-auth/seatd
-    sys-block/dust sys-block/partitionmanager sys-fs/cryfs sys-fs/duf sys-fs/fuse x11-misc/appmenu-gtk-module gui-apps/sddm
-    x11-misc/xsettingsd kde-plasma/oxygen x11-themes/kvantum kde-apps/kde-dev-utils net-misc/networkmanager)
+    kde-plasma/powerdevil kde-plasma/print-manager kde-plasma/qqc2-breeze-style kde-plasma/sddm-kcm
+    kde-plasma/spectacle kde-plasma/systemsettings kde-plasma/xdg-desktop-portal-kde media-gfx/nomacs
+    media-libs/pulseaudio-qt sys-block/partitionmanager x11-misc/appmenu-gtk-module gui-apps/sddm kde-plasma/oxygen
+    x11-themes/kvantum kde-apps/kde-dev-utils media-libs/ksanecore app-cdr/isoimagewriter kde-apps/ffmpegthumbs
+    kde-apps/audiocd-kio media-plugins/gst-plugins-qt6 net-libs/kdsoap kde-apps/kio-extras)
+
+PKG_DE_GNOME=(gnome-base/gnome-light gnome-base/gdm gnome-extra/gnome-tweaks gnome-extra/gnome-shell-extensions
+    gnome-base/nautilus gnome-extra/gnome-system-monitor gnome-extra/gnome-calculator gui-apps/gnome-console app-arch/file-roller
+    media-gfx/loupe sys-apps/xdg-desktop-portal-gnome sys-apps/gnome-disk-utility net-wireless/gnome-bluetooth
+    app-editors/gnome-text-editor gnome-extra/gnome-browser-connector media-video/totem gnome-base/gnome-keyring sys-block/gparted)
+
+PKG_DE_XFCE=(xfce-base/xfce4-meta xfce-extra/xfce4-pulseaudio-plugin xfce-extra/xfce4-whiskermenu-plugin
+    xfce-extra/xfce4-screenshooter xfce-extra/xfce4-notifyd xfce-extra/xfce4-taskmanager xfce-base/xfce4-power-manager
+    xfce-extra/thunar-archive-plugin xfce-base/thunar-volman xfce-base/tumbler x11-terms/xfce4-terminal app-editors/mousepad
+    media-gfx/ristretto xfce-extra/xfce4-screensaver app-arch/xarchiver xfce-extra/xfce4-clipman-plugin x11-themes/greybird
+    x11-misc/lightdm x11-misc/lightdm-gtk-greeter x11-base/xorg-server gnome-extra/nm-applet net-wireless/blueman
+    media-sound/pavucontrol gnome-base/gnome-keyring sys-block/gparted)
+
+PKG_DE_MATE=(mate-base/mate mate-extra/mate-utils mate-extra/mate-media mate-extra/mate-power-manager mate-extra/mate-screensaver
+    x11-terms/mate-terminal app-editors/pluma app-arch/engrampa mate-extra/caja-extensions mate-extra/mate-system-monitor
+    mate-extra/mate-polkit x11-misc/lightdm x11-misc/lightdm-gtk-greeter x11-base/xorg-server gnome-extra/nm-applet
+    net-wireless/blueman media-sound/pavucontrol gnome-base/gnome-keyring sys-block/gparted)
+
+PKG_DE_LABWC=(gui-wm/labwc gui-apps/waybar gui-apps/wofi gui-apps/mako gui-apps/swaybg gui-apps/swayidle gui-apps/swaylock
+    gui-apps/grim gui-apps/slurp gui-apps/wl-clipboard gui-apps/kanshi gui-terms/foot xfce-base/thunar xfce-base/thunar-volman
+    xfce-base/tumbler xfce-extra/thunar-archive-plugin app-arch/xarchiver app-editors/mousepad media-gfx/ristretto gui-libs/greetd
+    gui-apps/tuigreet gui-libs/xdg-desktop-portal-wlr gnome-extra/polkit-gnome gnome-extra/nm-applet net-wireless/blueman
+    media-sound/pavucontrol x11-base/xwayland gnome-base/gnome-keyring sys-block/gparted)
 
 PKG_ADMIN=(app-admin/sysklogd sys-apps/mlocate sys-apps/usbutils sys-apps/ethtool sys-apps/hdparm sys-process/lsof
     dev-debug/strace net-analyzer/tcpdump sys-process/htop sys-apps/dmidecode sys-apps/smartmontools sys-process/bottom
@@ -575,34 +657,66 @@ PKG_CLI=(app-misc/fastfetch app-misc/mc app-shells/starship sys-apps/eza dev-uti
 
 PKG_DEV=(dev-lang/ruby dev-python/versioneer dev-vcs/subversion dev-libs/libgit2-glib dev-libs/libusb-compat
     sys-libs/libudev-compat dev-libs/libfido2 sys-devel/mold sys-kernel/modprobed-db sys-block/gpart app-crypt/swtpm
-    app-emulation/cloud-init sys-block/nbd net-libs/kdsoap)
+    app-emulation/cloud-init sys-block/nbd)
 
-PKG_PRINT=(net-print/cups app-admin/system-config-printer media-gfx/sane-backends app-cdr/isoimagewriter app-admin/testdisk
-    sys-block/partimage app-backup/fsarchiver media-libs/ksanecore sys-fs/mtpfs)
+PKG_PRINT=(net-print/cups app-admin/system-config-printer media-gfx/sane-backends app-admin/testdisk sys-block/partimage
+    app-backup/fsarchiver sys-fs/mtpfs)
 
 PKG_POWER=(sys-auth/rtkit sys-power/power-profiles-daemon sys-apps/preload app-vim/udev-syntax sys-block/io-scheduler-udev-rules
     sys-apps/haveged)
 
 PKG_ZSH=(app-shells/zsh app-shells/gentoo-zsh-completions app-shells/zsh-completions app-shells/zsh-syntax-highlighting)
 
-PKG_MULTIMEDIA=(app-cdr/dvd+rw-tools media-fonts/liberation-fonts kde-apps/ffmpegthumbs kde-apps/audiocd-kio
-    media-plugins/gst-plugins-meta app-cdr/cdrdao media-plugins/gst-plugins-jpeg media-plugins/gst-plugins-libpng
-    media-plugins/gst-plugins-qt6 media-plugins/gst-plugins-faac media-plugins/gst-plugins-vaapi)
+PKG_MULTIMEDIA=(app-cdr/dvd+rw-tools media-fonts/liberation-fonts media-plugins/gst-plugins-meta app-cdr/cdrdao
+    media-plugins/gst-plugins-jpeg media-plugins/gst-plugins-libpng media-plugins/gst-plugins-faac
+    media-plugins/gst-plugins-vaapi)
 
 PKG_EXTRAS=(www-client/firefox-bin www-client/microsoft-edge net-im/telegram-desktop-bin app-editors/vscodium sys-process/btop)
 
 # Packages without which the system would not boot or have no desktop: their failure stops the install.
-CRITICAL_RE='^(sys-devel/gcc|sys-devel/binutils|sys-libs/glibc|sys-kernel/(gentoo-kernel|installkernel|dracut|linux-firmware)|sys-boot/grub|sys-apps/openrc|sys-auth/elogind|sys-apps/dbus|dev-qt/qt(base|declarative|wayland)|media-libs/mesa|kde-plasma/(plasma-workspace|plasma-desktop|kwin)|gui-apps/sddm|x11-base/xwayland|net-misc/networkmanager|app-shells/zsh|x11-drivers/nvidia-drivers|app-admin/sudo|dev-lang/python|sys-apps/portage)$'
+CRITICAL_RE='^(sys-devel/gcc|sys-devel/binutils|sys-libs/glibc|sys-kernel/(gentoo-kernel|installkernel|dracut|linux-firmware)|sys-boot/grub|sys-apps/openrc|sys-auth/elogind|sys-apps/dbus|dev-qt/qt(base|declarative|wayland)|media-libs/mesa|kde-plasma/(plasma-workspace|plasma-desktop|kwin)|gui-apps/sddm|gnome-base/(gnome-shell|gnome-session|gdm)|xfce-base/(xfce4-session|xfwm4|xfce4-panel|xfdesktop)|mate-base/(mate-session-manager|mate-panel)|x11-misc/lightdm|x11-base/xorg-server|gui-wm/labwc|gui-libs/greetd|x11-base/xwayland|net-misc/networkmanager|app-shells/zsh|x11-drivers/nvidia-drivers|app-admin/sudo|dev-lang/python|sys-apps/portage)$'
 
 # ---- make.conf ---------------------------------------------------------------------------------
 HARD_FLAGS="-march=native -O3 -pipe -flto=auto -fgraphite-identity -floop-nest-optimize"
 NOLTO_FLAGS="-march=native -O3 -pipe -fgraphite-identity -floop-nest-optimize -fno-lto"
 SAFE_FLAGS="-march=native -O2 -pipe -fno-lto"
+GI_MARCH="-march=native"
+
+# Hybrid CPUs (P-cores + E-cores, e.g. Intel 12th-14th gen) report different L1 cache sizes per core,
+# so -march=native expands differently depending on the core and Gentoo's gcc ebuild refuses it
+# ("Varying l1-cache-size found", bug #915389). There, -march=native is replaced by exactly what it
+# means for this CPU minus the cache sizes (same result as resolve-march-native --drop-cache-sizes):
+# the -march name gcc detects + the ISA flags native adds (-m...) or removes (-mno-...).
+resolve_march() {       # runs inside the new system (its gcc); sets GI_MARCH and the flag tiers
+    GI_MARCH="-march=native"
+    local sizes; sizes=$(cat /sys/devices/system/cpu/cpu[0-9]*/cache/index0/size 2>/dev/null | sort -u | wc -l)
+    if [ "$sizes" -gt 1 ]; then
+        local arch t; arch=$(gcc -Q --help=target -march=native 2>/dev/null | awk '$1=="-march="{print $2; exit}')
+        if [ -n "$arch" ] && [ "$arch" != native ]; then
+            t=$(mktemp -d)
+            gcc -Q --help=target -march=native   2>/dev/null | awk '$2=="[enabled]"{print $1}' | sort > "$t/n"
+            gcc -Q --help=target -march="$arch" 2>/dev/null | awk '$2=="[enabled]"{print $1}' | sort > "$t/a"
+            GI_MARCH="-march=$arch $(comm -23 "$t/n" "$t/a" | grep '^-m' | tr '\n' ' ')$(comm -13 "$t/n" "$t/a" | grep '^-m' | sed 's/^-m/-mno-/' | tr '\n' ' ')"
+            GI_MARCH="${GI_MARCH% }"; rm -rf "$t"
+            info "hybrid CPU (different L1 cache per core): -march=native -> $GI_MARCH"
+        fi
+    fi
+    HARD_FLAGS="${HARD_FLAGS/-march=native/$GI_MARCH}"
+    NOLTO_FLAGS="${NOLTO_FLAGS/-march=native/$GI_MARCH}"
+    SAFE_FLAGS="${SAFE_FLAGS/-march=native/$GI_MARCH}"
+    # files written by an earlier run (resume) still say -march=native: switch them too
+    if [ "$GI_MARCH" != "-march=native" ]; then
+        local f; for f in "$ETC_P/make.conf" "$ETC_P"/env/gi-*.conf; do
+            [ -f "$f" ] && grep -q -- '-march=native' "$f" && sed -i "s/-march=native/$GI_MARCH/g" "$f"
+        done
+    fi
+    return 0
+}
 
 write_makeconf() {      # write_makeconf safe|hard
     local mode="$1" flags ldflags
     if [ "$mode" = hard ]; then flags="$GI_HARD_FLAGS"; ldflags="\${COMMON_FLAGS} -Wl,-O1 -Wl,--as-needed"
-    else flags="-march=native -O2 -pipe"; ldflags="-Wl,-O1 -Wl,--as-needed"; fi
+    else flags="$GI_MARCH -O2 -pipe"; ldflags="-Wl,-O1 -Wl,--as-needed"; fi
     local cpuline=""; [ -s "$GI_DIR/cpu_flags" ] && cpuline="CPU_FLAGS_X86=\"$(cat "$GI_DIR/cpu_flags")\""
     local grubp="efi-64"; [ "$HW_FIRMWARE" = bios ] && grubp="pc"
     cat > "$ETC_P/make.conf" <<EOF
@@ -643,6 +757,9 @@ write_portage_files() {
     done
     # files autounmask writes into (it uses the last file of each directory)
     touch "$ETC_P/package.use/zz-autounmask" "$ETC_P/package.license/zz-autounmask" "$ETC_P/package.accept_keywords/zz-autounmask"
+    # source-built kernel only: else linux-firmware/installkernel pull virtual/dist-kernel -> gentoo-kernel-bin early,
+    # nvidia-drivers builds against it, and depclean later removes it (seen 2026-12-12: orphan kernel booted by GRUB)
+    echo "sys-kernel/gentoo-kernel-bin" > "$ETC_P/package.mask/dist-kernel-bin"
 
     cat > "$ETC_P/package.use/gcc" <<'EOF'
 sys-devel/gcc lto graphite rust -cet -doc -nls
@@ -696,6 +813,7 @@ media-gfx/imagemagick postscript
 EOF
     cat > "$ETC_P/package.use/multimedia" <<'EOF'
 media-video/mpv openal rubberband vaapi vdpau -lua
+gui-apps/waybar network pulseaudio tray
 media-plugins/gst-plugins-meta theora
 media-libs/mlt -lto -glaxnimate frei0r ffmpeg
 media-libs/gst-plugins-base theora
@@ -730,6 +848,7 @@ FFLAGS="$SAFE_FLAGS"
 LDFLAGS="-Wl,-O1 -Wl,--as-needed -fno-lto"
 RUSTFLAGS="-C target-cpu=native"
 EOF
+    write_uselto_tier
     echo "MAKEOPTS=\"-j$HW_HEAVY_JOBS -l$HW_NPROC\"" > "$ETC_P/env/gi-lowjobs.conf"
     echo "MAKEOPTS=\"-j1\"" > "$ETC_P/env/gi-onejob.conf"
     cat > "$ETC_P/env/wv-template-workaround" <<'EOF'
@@ -765,10 +884,32 @@ drop_lines() {  # drop_lines FILE AWK-CONDITION-ON-$0  (no regex escaping proble
     [ -f "$1" ] || return 0
     awk -v p="$3" "!($2)" "$1" > "$1.tmp" && mv "$1.tmp" "$1"
 }
+write_uselto_tier() {
+    # gcc: LTO comes from USE=lto (bootstrap-lto), the eclass strips -flto* itself. -fno-lto in its
+    # CFLAGS breaks that bootstrap (LTO objects linked without the plugin), so its safe tier has none
+    cat > "$ETC_P/env/gi-safe-uselto.conf" <<EOF
+COMMON_FLAGS="${SAFE_FLAGS/ -fno-lto/}"
+CFLAGS="${SAFE_FLAGS/ -fno-lto/}"
+CXXFLAGS="${SAFE_FLAGS/ -fno-lto/}"
+FCFLAGS="${SAFE_FLAGS/ -fno-lto/}"
+FFLAGS="${SAFE_FLAGS/ -fno-lto/}"
+LDFLAGS="-Wl,-O1 -Wl,--as-needed"
+EOF
+}
+# packages whose LTO is switched by USE=lto, not by CFLAGS: their "no LTO" tier is USE=-lto
+USE_LTO_PKGS=" sys-devel/gcc "
 set_tier() {    # set_tier cat/pkg VERSION hard|nolto|safe|skipped
     local p="$1" v="$2" t="$3" envs=""
     drop_lines "$GI_DIR/tiers" '$1==p' "$p"; echo "$p $v $t" >> "$GI_DIR/tiers"
     case "$t" in nolto) envs="gi-nolto.conf" ;; safe) envs="gi-safe.conf" ;; esac
+    if [[ "$USE_LTO_PKGS" == *" $p "* ]]; then
+        mkdir -p "$ETC_P/package.use"
+        drop_lines "$ETC_P/package.use/zz-gentoo-autoinstall" '$NF=="gi:"p' "$p"
+        case "$t" in
+            nolto) envs=""; echo "~$p-$v -lto # gi:$p" >> "$ETC_P/package.use/zz-gentoo-autoinstall" ;;
+            safe)  envs="gi-safe-uselto.conf"; echo "~$p-$v -lto # gi:$p" >> "$ETC_P/package.use/zz-gentoo-autoinstall" ;;
+        esac
+    fi
     grep -qx "$p $v" "$GI_DIR/lowjobs" 2>/dev/null && envs+=" gi-onejob.conf"
     drop_lines "$ETC_P/package.env/zz-gentoo-autoinstall" '$NF=="gi:"p' "$p"
     [ -n "$envs" ] && echo "~$p-$v $envs # gi:$p" >> "$ETC_P/package.env/zz-gentoo-autoinstall"
@@ -907,7 +1048,7 @@ c_sync() {
     emerge-webrsync || return 1
 }
 c_profile() {
-    eselect profile set "$GI_PROFILE" || return 1
+    eselect profile set "$(profile_for "${GI_DESKTOP:-plasma}")" || return 1
     ok "profile: $(eselect profile show | tail -1 | xargs)"
 }
 c_makeconf_safe() { write_portage_files; write_makeconf safe; }
@@ -998,6 +1139,67 @@ PYEOF
 
 c_devtools() { [ "$GI_ANDROID" = y ] || return 0; group devtools "${PKG_DEVTOOLS[@]}"; }
 
+# NVIDIA open kernel module freeze fix (upstream PR #1542, issue #1540: btreeUnlink of a node that was never
+# inserted -> RM lock spin -> whole desktop freezes, 620.70.06 .. 621.73.04 at least). Installed as a user patch
+# scoped to ONE version, and only when it applies cleanly to that version's source, so an upstream fix or a
+# changed file never breaks an emerge. Called before every nvidia-drivers build (install + gentoo-update).
+nvidia_patches() {
+    case "$HW_NVIDIA_GEN" in modern|blackwell) ;; *) return 0 ;; esac
+    local best v dist tarball w pdir
+    best=$(portageq best_visible / x11-drivers/nvidia-drivers 2>/dev/null) || return 0
+    [ -n "$best" ] || return 0
+    v=${best#x11-drivers/nvidia-drivers-}; v=${v%-r[0-9]*}
+    pdir="$ETC_P/patches/x11-drivers/nvidia-drivers-$v"
+    [ -f "$pdir/0001-pr1542-devmemorytable-unlink-only-if-inserted.patch" ] && return 0
+    emerge --fetchonly --quiet "=$best" >> "$GI_DIR/logs/nvidia-patch.log" 2>&1 || { warn "nvidia patch: fetch failed, building without it"; return 0; }
+    dist=$(portageq distdir); tarball="$dist/NVIDIA-kernel-module-source-$v.tar.xz"
+    [ -f "$tarball" ] || { warn "nvidia patch: no kernel-module-source for $v, building without it"; return 0; }
+    w=$(mktemp -d /var/tmp/gi-nvpatch.XXXXXX)
+    mkdir -p "$w/p"
+    cat > "$w/p/0001-pr1542-devmemorytable-unlink-only-if-inserted.patch" <<'EOF'
+https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1542 (paths rebased onto the ebuild's work dir)
+--- a/kernel-module-source/src/nvidia/src/kernel/rmapi/mapping_list.c
++++ b/kernel-module-source/src/nvidia/src/kernel/rmapi/mapping_list.c
+@@ -175,6 +175,7 @@ intermapRegisterDmaMapping
+     NV_STATUS             rmStatus = NV_OK;
+     PNODE                 pNode;
+     NvU64 alignment = 0;
++    NvBool                bDevMemoryTableNodeInserted = NV_FALSE;
+ 
+     //
+     // OS46_FLAGS_DMA_UNICAST_REUSE_ALLOC asked for one more mapping of a VA that
+@@ -255,6 +256,7 @@ intermapRegisterDmaMapping
+         pVirtualMemory->devMemoryTableNode.Data = pVirtualMemory;
+ 
+         NV_ASSERT_OK_OR_RETURN(btreeInsert(&pVirtualMemory->devMemoryTableNode, &pDevice->DevMemoryTable));
++        bDevMemoryTableNodeInserted = NV_TRUE;
+     }
+ 
+     // register the 'dmaOffset' list itself
+@@ -265,7 +267,10 @@ intermapRegisterDmaMapping
+                   "Failed to insert new mapping node for range 0x%llX-0x%llX!\n",
+                   pNode->keyStart, pNode->keyEnd);
+         DBG_BREAKPOINT();
+-        btreeUnlink(&pVirtualMemory->devMemoryTableNode, &pDevice->DevMemoryTable);
++        if (bDevMemoryTableNodeInserted)
++        {
++            btreeUnlink(&pVirtualMemory->devMemoryTableNode, &pDevice->DevMemoryTable);
++        }
+         portMemFree(pNode);
+         return rmStatus;
+     }
+EOF
+    if ( cd "$w" && tar xJf "$tarball" "NVIDIA-kernel-module-source-$v/src/nvidia/src/kernel/rmapi/mapping_list.c" \
+         && mv "NVIDIA-kernel-module-source-$v" kernel-module-source \
+         && patch -p1 --dry-run -s < p/0001-pr1542-devmemorytable-unlink-only-if-inserted.patch ) >> "$GI_DIR/logs/nvidia-patch.log" 2>&1; then
+        mkdir -p "$pdir"; cp "$w/p/"*.patch "$pdir/"
+        ok "nvidia $v: freeze fix (PR #1542) will be applied"
+    else
+        warn "nvidia $v: freeze fix (PR #1542) does not apply (fixed upstream or code changed), skipped"
+    fi
+    rm -rf "$w"
+}
+
 c_kernel() {
     mkdir -p /etc/dracut.conf.d /etc/kernel/config.d
     cat > /etc/dracut.conf.d/00-gentoo.conf <<'EOF'
@@ -1008,6 +1210,12 @@ uefi="no"
 omit_dracutmodules+=" systemd systemd-networkd "
 compress="zstd"
 EOF
+    # nvidia-drivers: keep nouveau out of the initramfs, else it binds the GPU before the
+    # /etc/modprobe.d blacklist is read (seen on first boot 2026-12-12: nvidia "already bound to nouveau")
+    if [ "$HW_GPU_NVIDIA" = y ] && [ "$HW_NVIDIA_GEN" != nouveau ]; then
+        printf '# nvidia-drivers in use: nouveau must not load from the initramfs\nomit_drivers+=" nouveau "\n' \
+            > /etc/dracut.conf.d/20-no-nouveau.conf
+    fi
     # kernel built for THIS cpu (Linux >= 6.16: X86_NATIVE_CPU passes -march=native)
     printf 'CONFIG_X86_NATIVE_CPU=y\n' > /etc/kernel/config.d/90-native-cpu.config
     local cmd="quiet splash"
@@ -1031,8 +1239,18 @@ EOF
         grub-install --target=i386-pc "$GI_DISK" >> "$GI_DIR/logs/grub.log" 2>&1 || return 1
     fi
     gi_emerge kernel normal sys-kernel/gentoo-kernel || return 1
+    # out-of-tree modules build against /usr/src/linux: point it at the kernel just built
+    local ksrc kver
+    ksrc=$(ls -d /usr/src/linux-*-gentoo-dist 2>/dev/null | sort -V | tail -1)
+    [ -n "$ksrc" ] && [ -f "$ksrc/.config" ] || { err "gentoo-kernel sources not found in /usr/src"; return 1; }
+    eselect kernel set "$(basename "$ksrc")" >> "$GI_DIR/logs/grub.log" 2>&1 || ln -sfn "$(basename "$ksrc")" /usr/src/linux
+    kver=${ksrc#/usr/src/linux-}
     if [ "$HW_GPU_NVIDIA" = y ] && [ "$HW_NVIDIA_GEN" != nouveau ]; then
+        nvidia_patches
         gi_emerge nvidia normal x11-drivers/nvidia-drivers || return 1
+        ls "/lib/modules/$kver/video/nvidia.ko"* >/dev/null 2>&1 \
+            || { err "nvidia.ko was not built for kernel $kver"; return 1; }
+        ok "nvidia module built for $kver"
     fi
     grub-mkconfig -o /boot/grub/grub.cfg >> "$GI_DIR/logs/grub.log" 2>&1 || return 1
     ls /boot/vmlinuz-* >/dev/null 2>&1 && ls /boot/initramfs-* >/dev/null 2>&1 || { err "no kernel/initramfs in /boot"; return 1; }
@@ -1063,7 +1281,8 @@ c_sysconfig() {
 c_mtp() { group mtp "${PKG_MTP[@]}"; }
 
 c_desktop() {
-    local -a pk=("${PKG_DESKTOP[@]}")
+    local -n de_list="PKG_DE_${GI_DESKTOP^^}"
+    local -a pk=("${PKG_GUI_COMMON[@]}" "${de_list[@]}")
     [ "$HW_GPU_AMD" = y ] && pk+=(media-libs/amdgpu-pro-vulkan)
     group desktop "${pk[@]}"
 }
@@ -1088,7 +1307,7 @@ load_on_start="yes"
 unload_on_stop="no"
 num_devices="1"
 type0="swap"
-flag0="-p 100"
+flag0="100"
 size0=$zmb
 algo0="lz4"
 labl0="zram_swap"
@@ -1097,8 +1316,8 @@ EOF
     cat > /etc/sysctl.d/99-build-swap.conf <<EOF
 vm.swappiness=100
 vm.page-cluster=0
-vm.dirty_ratio=40
-vm.dirty_background_ratio=10
+vm.dirty_bytes=1073741824
+vm.dirty_background_bytes=268435456
 vm.dirty_expire_centisecs=1500
 vm.dirty_writeback_centisecs=100
 vm.vfs_cache_pressure=200
@@ -1160,18 +1379,273 @@ c_user() {
     chown -R "$GI_USER:$GI_USER" "/home/$GI_USER"; chmod 700 "/home/$GI_USER"
 }
 
-c_sddm() {
-    [ -f /etc/conf.d/display-manager ] && sed -i 's/^DISPLAYMANAGER=.*/DISPLAYMANAGER="sddm"/' /etc/conf.d/display-manager
-    grep -q '^DISPLAYMANAGER="sddm"' /etc/conf.d/display-manager 2>/dev/null || echo 'DISPLAYMANAGER="sddm"' >> /etc/conf.d/display-manager
-    mkdir -p /etc/sddm.conf.d
+# ---- optional themes ------------------------------------------------------------------------
+# Packaged themes come from Gentoo (updated by emerge). GitHub themes are cloned to $GI_DIR/themes and
+# installed with their own installer; gentoo-update pulls them and reinstalls when they changed.
+# A theme never stops the install: any failure is a warning and the desktop keeps its own look.
+theme_ids_for() { case "$1" in plasma) echo "orchis whitesur" ;; *) echo "orchis whitesur nordic arc dracula" ;; esac; }
+theme_desc() {
+    case "$1" in
+        orchis)   echo "Orchis   - clean Material look, Tela icons" ;;
+        whitesur) echo "WhiteSur - macOS look, WhiteSur icons" ;;
+        nordic)   echo "Nordic   - dark, cool Nord colours, Papirus icons" ;;
+        arc)      echo "Arc Dark - classic flat look, Papirus icons" ;;
+        dracula)  echo "Dracula  - dark purple, Papirus icons" ;;
+    esac
+}
+theme_url() {   # theme_url ID DESKTOP  (preview page with screenshots)
+    case "$1:$2" in
+        orchis:plasma)   echo https://github.com/vinceliuice/Orchis-kde ;;
+        orchis:*)        echo https://github.com/vinceliuice/Orchis-theme ;;
+        whitesur:plasma) echo https://github.com/vinceliuice/WhiteSur-kde ;;
+        whitesur:*)      echo https://github.com/vinceliuice/WhiteSur-gtk-theme ;;
+        nordic:*)        echo https://github.com/EliverLara/Nordic ;;
+        arc:*)           echo https://github.com/jnsh/arc-theme ;;
+        dracula:*)       echo https://github.com/dracula/gtk ;;
+    esac
+}
+theme_pkgs() {  # Gentoo packages of a theme
+    case "$1" in
+        orchis) echo x11-themes/tela-icon-theme ;;
+        nordic|dracula) echo x11-themes/papirus-icon-theme ;;
+        arc) echo "x11-themes/arc-theme x11-themes/papirus-icon-theme" ;;
+    esac
+}
+theme_repos() { # GitHub repos of a theme for a desktop
+    case "$1:$2" in
+        orchis:plasma)   echo vinceliuice/Orchis-kde ;;
+        orchis:*)        echo vinceliuice/Orchis-theme ;;
+        whitesur:plasma) echo "vinceliuice/WhiteSur-kde vinceliuice/WhiteSur-icon-theme" ;;
+        whitesur:*)      echo "vinceliuice/WhiteSur-gtk-theme vinceliuice/WhiteSur-icon-theme" ;;
+        nordic:*)        echo EliverLara/Nordic ;;
+        dracula:*)       echo dracula/gtk ;;
+    esac
+}
+theme_names() { # "GTK-THEME ICON-THEME PLASMA-LOOK-AND-FEEL" made default
+    case "$1" in
+        orchis)   echo "Orchis-Dark Tela-dark com.github.vinceliuice.Orchis-dark" ;;
+        whitesur) echo "WhiteSur-Dark WhiteSur-dark com.github.vinceliuice.WhiteSur-dark" ;;
+        nordic)   echo "Nordic Papirus-Dark -" ;;
+        arc)      echo "Arc-Dark Papirus-Dark -" ;;
+        dracula)  echo "Dracula Papirus-Dark -" ;;
+    esac
+}
+
+theme_repo_install() {  # theme_repo_install owner/repo DIR   (runs the theme's own installer, as root, no prompts)
+    local r="$1" d="$2" t
+    case "$r" in
+        vinceliuice/Orchis-theme)        (cd "$d" && ./install.sh -d /usr/share/themes) ;;
+        vinceliuice/WhiteSur-gtk-theme)  (cd "$d" && ./install.sh -d /usr/share/themes --silent-mode) ;;
+        vinceliuice/WhiteSur-icon-theme) (cd "$d" && ./install.sh -d /usr/share/icons) ;;
+        vinceliuice/Orchis-kde|vinceliuice/WhiteSur-kde) (cd "$d" && ./install.sh) ;;
+        EliverLara/Nordic|dracula/gtk)   # plain theme folders: copy the theme parts only
+            t=/usr/share/themes/Nordic; [ "$r" = dracula/gtk ] && t=/usr/share/themes/Dracula
+            rm -rf "$t.new"; mkdir -p "$t.new" || return 1
+            local x; for x in index.theme assets gtk-2.0 gtk-3.0 gtk-3.20 gtk-4.0 metacity-1 xfwm4 gnome-shell cinnamon; do
+                [ -e "$d/$x" ] && cp -a "$d/$x" "$t.new/"
+            done
+            [ -f "$t.new/index.theme" ] || return 1
+            rm -rf "$t"; mv "$t.new" "$t" ;;
+        *) return 1 ;;
+    esac
+}
+
+theme_refresh() {   # theme_refresh [force]: clone/pull the GitHub parts of the chosen theme, (re)install what changed
+    local force="${1:-}" r d head mark rc=0
+    [ "${GI_THEME:-none}" = none ] && return 0
+    command -v git >/dev/null || { warn "theme: git missing"; return 1; }
+    mkdir -p "$GI_DIR/themes"
+    for r in $(theme_repos "$GI_THEME" "$GI_DESKTOP"); do
+        d="$GI_DIR/themes/${r//\//_}"
+        if [ -d "$d/.git" ]; then
+            timeout 300 git -C "$d" fetch -q --depth 1 origin && git -C "$d" reset -q --hard FETCH_HEAD \
+                || { warn "theme: could not update $r (keeping the installed version)"; rc=1; continue; }
+        else
+            rm -rf "$d"; timeout 300 git clone -q --depth 1 "https://github.com/$r" "$d" \
+                || { warn "theme: could not download $r"; rc=1; continue; }
+        fi
+        head="$(git -C "$d" rev-parse HEAD)"; mark="$(cat "$d.installed" 2>/dev/null)"
+        if [ "$head" != "$mark" ] || [ "$force" = force ]; then
+            if timeout 900 bash -c "$(declare -f theme_repo_install); theme_repo_install '$r' '$d'" </dev/null >> "$GI_DIR/logs/themes.log" 2>&1; then
+                echo "$head" > "$d.installed"; ok "theme: $r installed (${head:0:7})"
+            else
+                warn "theme: the installer of $r failed (see $GI_DIR/logs/themes.log)"; rc=1
+            fi
+        fi
+    done
+    return $rc
+}
+
+theme_apply() {     # make the theme the default look of the chosen desktop (the user can still change it)
+    local gtk icon lnf h="/home/$GI_USER" sd=/usr/share/glib-2.0/schemas
+    read -r gtk icon lnf <<<"$(theme_names "$GI_THEME")"
+    [ -d "/usr/share/themes/$gtk" ] || [ "$GI_DESKTOP" = plasma ] || { warn "theme: $gtk is not installed, keeping the default look"; return 1; }
+    has_schema() { grep -qs "id=\"$1\"" "$sd"/*.gschema.xml; }
     {
-        if [ "$GI_AUTOLOGIN" = y ]; then printf '[Autologin]\nUser=%s\nSession=plasma\nRelogin=false\n\n' "$GI_USER"; fi
-        printf '[General]\nHaltCommand=\nRebootCommand=\n\n[Theme]\nCurrent=breeze\n\n[Users]\nMaximumUid=60000\nMinimumUid=1000\n'
-    } > /etc/sddm.conf.d/kde_settings.conf
-    chown root:root /etc/sddm.conf.d/*.conf; chmod 644 /etc/sddm.conf.d/*.conf
+        if has_schema org.gnome.desktop.interface; then printf '[org.gnome.desktop.interface]\ngtk-theme=\x27%s\x27\nicon-theme=\x27%s\x27\n\n' "$gtk" "$icon"; fi
+        if has_schema org.gnome.desktop.wm.preferences; then printf '[org.gnome.desktop.wm.preferences]\ntheme=\x27%s\x27\n\n' "$gtk"; fi
+        if has_schema org.mate.interface; then printf '[org.mate.interface]\ngtk-theme=\x27%s\x27\nicon-theme=\x27%s\x27\n\n' "$gtk" "$icon"; fi
+        if has_schema org.mate.Marco.general; then printf '[org.mate.Marco.general]\ntheme=\x27%s\x27\n\n' "$gtk"; fi
+    } > "$sd/99_gentoo-autoinstall.gschema.override"
+    [ -s "$sd/99_gentoo-autoinstall.gschema.override" ] || rm -f "$sd/99_gentoo-autoinstall.gschema.override"
+    glib-compile-schemas "$sd" >> "$GI_DIR/logs/themes.log" 2>&1 || warn "theme: glib-compile-schemas reported a problem"
+    mkdir -p "$h/.config/gtk-3.0"
+    printf '[Settings]\ngtk-theme-name=%s\ngtk-icon-theme-name=%s\n' "$gtk" "$icon" > "$h/.config/gtk-3.0/settings.ini"
+    case "$GI_DESKTOP" in
+        xfce)
+            local x="$h/.config/xfce4/xfconf/xfce-perchannel-xml"; mkdir -p "$x"
+            printf '<?xml version="1.0" encoding="UTF-8"?>\n<channel name="xsettings" version="1.0">\n  <property name="Net" type="empty">\n    <property name="ThemeName" type="string" value="%s"/>\n    <property name="IconThemeName" type="string" value="%s"/>\n  </property>\n</channel>\n' "$gtk" "$icon" > "$x/xsettings.xml"
+            [ -d "/usr/share/themes/$gtk/xfwm4" ] && printf '<?xml version="1.0" encoding="UTF-8"?>\n<channel name="xfwm4" version="1.0">\n  <property name="general" type="empty">\n    <property name="theme" type="string" value="%s"/>\n  </property>\n</channel>\n' "$gtk" > "$x/xfwm4.xml" ;;
+        plasma)
+            # Plasma applies a global theme from inside the session: do it once at the first login
+            mkdir -p "$h/.config/autostart" /usr/local/libexec
+            cat > /usr/local/libexec/gi-apply-plasma-theme <<EOF
+#!/bin/sh
+plasma-apply-lookandfeel -a '$lnf' && kwriteconfig6 --file kdeglobals --group Icons --key Theme '$icon'
+rm -f "\$HOME/.config/autostart/gi-apply-theme.desktop"
+EOF
+            chmod 755 /usr/local/libexec/gi-apply-plasma-theme
+            printf '[Desktop Entry]\nType=Application\nName=Apply theme once\nExec=/usr/local/libexec/gi-apply-plasma-theme\nX-KDE-autostart-phase=2\n' > "$h/.config/autostart/gi-apply-theme.desktop" ;;
+    esac
+    chown -R "$GI_USER:$GI_USER" "$h/.config"
+    ok "theme: $GI_THEME is the default look ($gtk, $icon icons)"
+    return 0
+}
+
+c_themes() {
+    [ "${GI_THEME:-none}" = none ] && return 0
+    local -a pk; read -r -a pk <<<"$(theme_pkgs "$GI_THEME") dev-vcs/git dev-lang/sassc"
+    group themes "${pk[@]}" || warn "theme: some theme packages failed"
+    theme_refresh force || warn "theme: part of the theme could not be installed"
+    theme_apply || true
+    return 0
+}
+
+dm_for() { case "$1" in plasma) echo sddm ;; gnome) echo gdm ;; xfce|mate) echo lightdm ;; labwc) echo greetd ;; esac; }
+
+c_login() {     # login screen of the chosen desktop (+ autologin), started by the display-manager service
+    local dm; dm="$(dm_for "$GI_DESKTOP")"
+    [ -f /etc/conf.d/display-manager ] && sed -i "s/^DISPLAYMANAGER=.*/DISPLAYMANAGER=\"$dm\"/" /etc/conf.d/display-manager
+    grep -q "^DISPLAYMANAGER=\"$dm\"" /etc/conf.d/display-manager 2>/dev/null || echo "DISPLAYMANAGER=\"$dm\"" >> /etc/conf.d/display-manager
+    case "$GI_DESKTOP" in
+        plasma)
+            mkdir -p /etc/sddm.conf.d
+            {
+                if [ "$GI_AUTOLOGIN" = y ]; then printf '[Autologin]\nUser=%s\nSession=plasma\nRelogin=false\n\n' "$GI_USER"; fi
+                printf '[General]\nHaltCommand=\nRebootCommand=\n\n[Theme]\nCurrent=breeze\n\n[Users]\nMaximumUid=60000\nMinimumUid=1000\n'
+            } > /etc/sddm.conf.d/kde_settings.conf
+            chmod 644 /etc/sddm.conf.d/kde_settings.conf ;;
+        gnome)
+            mkdir -p /etc/gdm
+            {
+                printf '[daemon]\n'
+                if [ "$GI_AUTOLOGIN" = y ]; then printf 'AutomaticLoginEnable=True\nAutomaticLogin=%s\n' "$GI_USER"; fi
+                printf '\n[security]\n\n[xdmcp]\n\n[chooser]\n\n[debug]\n'
+            } > /etc/gdm/custom.conf ;;
+        xfce|mate)
+            local sess=xfce; [ "$GI_DESKTOP" = mate ] && sess=mate
+            mkdir -p /etc/lightdm/lightdm.conf.d
+            {
+                printf '[Seat:*]\ngreeter-session=lightdm-gtk-greeter\nuser-session=%s\n' "$sess"
+                if [ "$GI_AUTOLOGIN" = y ]; then printf 'autologin-user=%s\nautologin-session=%s\n' "$GI_USER" "$sess"; fi
+            } > /etc/lightdm/lightdm.conf.d/50-gentoo-autoinstall.conf ;;
+        labwc)
+            mkdir -p /etc/greetd
+            {
+                printf '[terminal]\nvt = 7\n\n[default_session]\n'
+                printf 'command = "tuigreet --time --asterisks --cmd \x27dbus-run-session labwc\x27"\nuser = "greetd"\n'
+                if [ "$GI_AUTOLOGIN" = y ]; then printf '\n[initial_session]\ncommand = "dbus-run-session labwc"\nuser = "%s"\n' "$GI_USER"; fi
+            } > /etc/greetd/config.toml
+            write_labwc_config "/home/$GI_USER" ;;
+    esac
     mkdir -p /etc/NetworkManager/conf.d
     printf '[connection]\nwifi.powersave = 2\n' > /etc/NetworkManager/conf.d/wifi-powersave.conf
     [ "$HW_WIFI_INTEL" = y ] && echo "options iwlwifi enable_ini=0" > /etc/modprobe.d/iwlwifi.conf
+    return 0
+}
+
+write_labwc_config() {  # write_labwc_config HOME: a ready desktop on first login (panel, launcher, applets, keys)
+    local h="$1" c="$1/.config"
+    mkdir -p "$c/labwc" "$c/waybar" "$h/Pictures"
+    cat > "$c/labwc/autostart" <<'EOF'
+# started by labwc at login
+waybar >/dev/null 2>&1 &
+mako >/dev/null 2>&1 &
+swaybg -c '#2e3440' >/dev/null 2>&1 &
+nm-applet --indicator >/dev/null 2>&1 &
+blueman-applet >/dev/null 2>&1 &
+for a in /usr/libexec/polkit-gnome-authentication-agent-1 /usr/lib*/polkit-gnome/polkit-gnome-authentication-agent-1; do
+    [ -x "$a" ] && { "$a" >/dev/null 2>&1 & break; }
+done
+swayidle -w timeout 600 'swaylock -f -c 1e1e2e' before-sleep 'swaylock -f -c 1e1e2e' >/dev/null 2>&1 &
+EOF
+    {
+        echo "MOZ_ENABLE_WAYLAND=1"
+        echo "QT_QPA_PLATFORM=wayland;xcb"
+        [ "$HW_GPU_NVIDIA" = y ] && echo "WLR_NO_HARDWARE_CURSORS=1"
+    } > "$c/labwc/environment"
+    cat > "$c/labwc/rc.xml" <<'EOF'
+<?xml version="1.0"?>
+<labwc_config>
+  <theme><cornerRadius>8</cornerRadius><font name="sans" size="10" /></theme>
+  <keyboard>
+    <default />
+    <keybind key="W-Return"><action name="Execute" command="foot" /></keybind>
+    <keybind key="W-d"><action name="Execute" command="wofi --show drun" /></keybind>
+    <keybind key="W-e"><action name="Execute" command="thunar" /></keybind>
+    <keybind key="W-l"><action name="Execute" command="swaylock -f -c 1e1e2e" /></keybind>
+    <keybind key="W-q"><action name="Close" /></keybind>
+    <keybind key="W-Up"><action name="ToggleMaximize" /></keybind>
+    <keybind key="Print"><action name="Execute" command="sh -c 'grim ~/Pictures/screenshot-$(date +%F-%H%M%S).png'" /></keybind>
+    <keybind key="S-Print"><action name="Execute" command="sh -c 'grim -g &quot;$(slurp)&quot; ~/Pictures/screenshot-$(date +%F-%H%M%S).png'" /></keybind>
+    <keybind key="XF86AudioRaiseVolume"><action name="Execute" command="wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+" /></keybind>
+    <keybind key="XF86AudioLowerVolume"><action name="Execute" command="wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-" /></keybind>
+    <keybind key="XF86AudioMute"><action name="Execute" command="wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle" /></keybind>
+  </keyboard>
+</labwc_config>
+EOF
+    cat > "$c/labwc/menu.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu>
+  <menu id="root-menu" label="">
+    <item label="Applications"><action name="Execute" command="wofi --show drun" /></item>
+    <item label="Terminal"><action name="Execute" command="foot" /></item>
+    <item label="Files"><action name="Execute" command="thunar" /></item>
+    <item label="Volume"><action name="Execute" command="pavucontrol" /></item>
+    <separator />
+    <item label="Reload config"><action name="Reconfigure" /></item>
+    <item label="Lock"><action name="Execute" command="swaylock -f -c 1e1e2e" /></item>
+    <item label="Log out"><action name="Exit" /></item>
+    <item label="Reboot"><action name="Execute" command="loginctl reboot" /></item>
+    <item label="Power off"><action name="Execute" command="loginctl poweroff" /></item>
+  </menu>
+</openbox_menu>
+EOF
+    cat > "$c/waybar/config.jsonc" <<'EOF'
+{
+  "layer": "top", "position": "top", "height": 30,
+  "modules-left": ["custom/apps", "wlr/taskbar"],
+  "modules-center": ["clock"],
+  "modules-right": ["pulseaudio", "network", "battery", "tray"],
+  "custom/apps": { "format": " Apps ", "on-click": "wofi --show drun", "tooltip": false },
+  "wlr/taskbar": { "on-click": "activate", "on-click-middle": "close", "icon-size": 18 },
+  "clock": { "format": "{:%a %d %b  %H:%M}" },
+  "pulseaudio": { "format": "vol {volume}%", "format-muted": "muted", "on-click": "pavucontrol" },
+  "network": { "format-wifi": "wifi {signalStrength}%", "format-ethernet": "wired", "format-disconnected": "offline",
+               "on-click": "nm-connection-editor" },
+  "battery": { "format": "bat {capacity}%" },
+  "tray": { "spacing": 8 }
+}
+EOF
+    cat > "$c/waybar/style.css" <<'EOF'
+* { font-family: sans-serif; font-size: 13px; border: none; border-radius: 0; min-height: 0; }
+window#waybar { background: rgba(30, 30, 46, 0.92); color: #cdd6f4; }
+#custom-apps { background: #89b4fa; color: #1e1e2e; padding: 0 10px; font-weight: bold; }
+#taskbar button { padding: 0 6px; color: #cdd6f4; }
+#taskbar button.active { background: #45475a; }
+#clock, #pulseaudio, #network, #battery, #tray { padding: 0 10px; }
+EOF
+    chown -R "$GI_USER:$GI_USER" "$c" "$h/Pictures" 2>/dev/null
     return 0
 }
 
@@ -1193,13 +1667,24 @@ c_services() {
     return 0
 }
 
+desktop_bins() {    # what must exist for the chosen desktop to start
+    case "$1" in
+        plasma) echo "startplasma-wayland sddm" ;;
+        gnome)  echo "gnome-shell gnome-session gdm" ;;
+        xfce)   echo "startxfce4 xfwm4 lightdm lightdm-gtk-greeter Xorg" ;;
+        mate)   echo "mate-session marco lightdm lightdm-gtk-greeter Xorg" ;;
+        labwc)  echo "labwc greetd tuigreet waybar wofi foot" ;;
+    esac
+}
+
 c_final() {
     grub-mkconfig -o /boot/grub/grub.cfg >> "$GI_DIR/logs/grub.log" 2>&1 || return 1
     local problems=0
     [ -s /boot/grub/grub.cfg ] && grep -q vmlinuz /boot/grub/grub.cfg || { err "grub.cfg has no kernel entry"; problems=1; }
     id "$GI_USER" >/dev/null || { err "user $GI_USER missing"; problems=1; }
-    [ -x /usr/bin/startplasma-wayland ] || { err "Plasma is not installed"; problems=1; }
-    [ -x /usr/bin/sddm ] || { err "SDDM is not installed"; problems=1; }
+    local b; for b in $(desktop_bins "$GI_DESKTOP"); do
+        PATH="$PATH:/usr/sbin:/sbin" command -v "$b" >/dev/null || { err "$GI_DESKTOP: $b is not installed"; problems=1; }
+    done
     {
         echo "Installed by gentoo-autoinstall $GI_VERSION on $(date '+%F %T')"
         echo "Packages: $(ls -d /var/db/pkg/*/* | wc -l)   Kernel: $(ls /boot/vmlinuz-* | xargs -n1 basename | tr '\n' ' ')"
@@ -1222,6 +1707,7 @@ chroot_main() {
     touch "$GI_DIR/report.txt" "$GI_DIR/tiers"
     src_profile
     export PS1="(chroot) "
+    resolve_march; write_uselto_tier
     if done_step makeconf-hard; then GI_HARD_FLAGS="$(sed -n 's/^COMMON_FLAGS="\(.*\)"/\1/p' $ETC_P/make.conf)"; fi
 
     run_step sync           c_sync
@@ -1252,7 +1738,8 @@ chroot_main() {
     run_step swap-zram      c_swapzram
     run_step android        c_android
     run_step user           c_user
-    run_step sddm           c_sddm
+    run_step login          c_login
+    run_step themes         c_themes
     run_step cleanup        c_cleanup
     run_step services       c_services
     run_step final          c_final
@@ -1305,7 +1792,7 @@ def info(cfl):
     t = cfl.split()
     olev = [x for x in t if re.match(r"-O\S*$", x)]
     lto = [x for x in t if x.startswith("-flto") or x == "-fno-lto"]
-    return {"native": "-march=native" in t, "O3": bool(olev) and olev[-1] == "-O3",
+    return {"native": "-march=" in t, "O3": bool(olev) and olev[-1] == "-O3",
             "lto": bool(lto) and lto[-1] != "-fno-lto", "graphite": "-fgraphite-identity" in t}
 rows = []
 for cat in sorted(os.listdir(vdb)) if os.path.isdir(vdb) else []:
@@ -1386,18 +1873,33 @@ PYEOF
 }
 
 # ---- installed system: update with the same automatic fallback ---------------------------------
+themes_main() {     # --themes: install/refresh the chosen theme now and make it the default look
+    [ "$EUID" -eq 0 ] || die "run as root"
+    GI_ROOTPFX=""; GI_LOGROOT="$GI_DIR/logs"; mkdir -p "$GI_LOGROOT"; GI_MAINLOG="$GI_LOGROOT/themes.log"
+    # shellcheck disable=SC1090
+    [ -f "$GI_DIR/config" ] && source "$GI_DIR/config"
+    GI_DESKTOP="${GI_DESKTOP:-plasma}"; GI_THEME="${GI_THEME:-none}"
+    [ "$GI_THEME" = none ] && { info "no theme chosen (GI_THEME=none in $GI_DIR/config)"; return 0; }
+    theme_refresh force; theme_apply
+}
+
 update_main() {
     [ "$EUID" -eq 0 ] || die "run as root"
     GI_ROOTPFX=""; GI_LOGROOT="$GI_DIR/logs"; mkdir -p "$GI_LOGROOT"; GI_MAINLOG="$GI_LOGROOT/update.log"
     touch "$GI_DIR/tiers" "$GI_DIR/report.txt"
     # shellcheck disable=SC1090
     [ -f "$GI_DIR/hw.conf" ] && source "$GI_DIR/hw.conf"
+    # shellcheck disable=SC1090
+    [ -f "$GI_DIR/config" ] && source "$GI_DIR/config"
+    GI_DESKTOP="${GI_DESKTOP:-plasma}"; GI_THEME="${GI_THEME:-none}"
     src_profile
     header "gentoo-update $(date '+%F %T')"
     emerge --sync >> "$GI_LOGROOT/sync.log" 2>&1 || die "emerge --sync failed (see $GI_LOGROOT/sync.log)"
     local label="update-$(date +%Y%m%d-%H%M)"
+    [ "${HW_GPU_NVIDIA:-n}" = y ] && nvidia_patches      # carry the freeze fix to a new driver version
     gi_emerge "$label" normal @world || die "the update stopped (see $GI_LOGROOT/emerge-$label.log)"
     gi_emerge "$label-preserved" normal @preserved-rebuild || warn "@preserved-rebuild had problems"
+    theme_refresh || warn "theme refresh had problems (the installed theme stays)"
     flags_report / "$GI_DIR/flags-report.html"
     ok "System updated. Optional cleanup: emerge --depclean --ask"
 }
@@ -1408,13 +1910,16 @@ validate_main() {
     : > "$GI_DIR/report.txt"; touch "$GI_DIR/tiers"
     HW_FIRMWARE=uefi HW_NPROC=$(nproc) HW_RAM_GB=16 HW_CPU_VENDOR=intel HW_CPU_MODEL=validate HW_GPU_INTEL=y HW_GPU_AMD=n
     HW_GPU_NVIDIA=n HW_NVIDIA_GEN=none HW_VIDEO_CARDS="intel virgl" HW_JOBS=4 HW_PKG_JOBS=1 HW_HEAVY_JOBS=2 HW_WIFI_INTEL=y
-    GI_HARD_FLAGS="$HARD_FLAGS"
-    eselect profile set "$GI_PROFILE" || exit 1
+    GI_HARD_FLAGS="$HARD_FLAGS"; GI_DESKTOP="${GI_DESKTOP:-plasma}"
+    local -n vde="PKG_DE_${GI_DESKTOP^^}"
+    echo "== desktop: $GI_DESKTOP  profile: $(profile_for "$GI_DESKTOP") =="
+    eselect profile set "$(profile_for "${GI_DESKTOP:-plasma}")" || exit 1
     write_portage_files; write_makeconf hard
     local all=("${PKG_ESSENTIALS[@]}" "${PKG_DEVTOOLS[@]}" "${PKG_FIRMWARE[@]}" sys-firmware/intel-microcode sys-boot/grub
-        sys-boot/os-prober sys-kernel/gentoo-kernel "${PKG_MTP[@]}" "${PKG_DESKTOP[@]}" "${PKG_ADMIN[@]}" "${PKG_NET[@]}"
+        sys-boot/os-prober sys-kernel/gentoo-kernel "${PKG_MTP[@]}" "${PKG_GUI_COMMON[@]}" "${vde[@]}" "${PKG_ADMIN[@]}" "${PKG_NET[@]}"
         "${PKG_AUDIO[@]}" "${PKG_GRAPHICS[@]}" media-libs/libva-intel-driver media-libs/libva-intel-media-driver "${PKG_CLI[@]}"
-        "${PKG_DEV[@]}" "${PKG_PRINT[@]}" "${PKG_POWER[@]}" "${PKG_ZSH[@]}" "${PKG_MULTIMEDIA[@]}" "${PKG_EXTRAS[@]}" sys-block/zram-init)
+        "${PKG_DEV[@]}" "${PKG_PRINT[@]}" "${PKG_POWER[@]}" "${PKG_ZSH[@]}" "${PKG_MULTIMEDIA[@]}" "${PKG_EXTRAS[@]}" sys-block/zram-init
+        dev-vcs/git x11-themes/tela-icon-theme x11-themes/papirus-icon-theme x11-themes/arc-theme)
     mapfile -t all < <(existing_atoms "${all[@]}" | awk '!s[$0]++')
     echo "== resolving ${#all[@]} atoms + @world (emptytree) =="
     # pass A = the hardcore rebuild of stage3 (+ toolchain); pass B = every package group on top
@@ -1435,6 +1940,11 @@ validate_main() {
     mapfile -t inst < <(installed_rebuild_set)
     vpass A --oneshot "${inst[@]}"
     vpass B --update --deep --newuse @world "${all[@]}"
+    local last; last="$(ls -1v "$GI_DIR"/logs/validate-B-*.out 2>/dev/null | tail -1)"
+    if [ -n "$last" ]; then
+        echo "== KDE packages pulled in: $(grep -cE '^\[ebuild[^]]*\] (kde-frameworks|kde-plasma|kde-apps)/' "$last")   Qt packages: $(grep -cE '^\[ebuild[^]]*\] dev-qt/' "$last") =="
+        [ "$GI_DESKTOP" != plasma ] && grep -E '^\[ebuild[^]]*\] (kde-frameworks|kde-plasma|kde-apps)/' "$last" | head -20
+    fi
     echo "== autounmask wrote =="; cat $ETC_P/package.use/zz-autounmask $ETC_P/package.license/zz-autounmask 2>/dev/null | grep -v '^#'
     cat "$GI_DIR/report.txt"
 }
@@ -1451,6 +1961,7 @@ main() {
             --validate) mode=validate ;;
             --status)   mode=status ;;
             --update)   mode=update ;;
+            --themes)   mode=themes ;;
             --flags-report) mode=flags ;;
             --root)     GI_FR_ROOT="$2"; shift ;;
             --html)     GI_FR_HTML="$2"; shift ;;
@@ -1466,6 +1977,7 @@ main() {
         validate) validate_main; exit $? ;;
         status)   live_status; exit 0 ;;
         update)   update_main; exit $? ;;
+        themes)   themes_main; exit $? ;;
         flags)    flags_report "$GI_FR_ROOT" "$GI_FR_HTML"; exit $? ;;
     esac
     # live mode: run inside tmux so a closed SSH session / terminal does not kill a day-long build
