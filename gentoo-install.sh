@@ -767,6 +767,9 @@ $cpuline
 MAKEOPTS="-j$HW_JOBS -l$HW_NPROC"
 EMERGE_DEFAULT_OPTS="--jobs=$HW_PKG_JOBS --load-average=$HW_NPROC --with-bdeps=y"
 FEATURES="parallel-fetch"
+# Builds yield to the desktop: CPU and disk only when nothing else wants them (full speed when idle)
+PORTAGE_NICENESS="19"
+PORTAGE_IONICE_COMMAND="ionice -c 3 -p \\\${PID}"
 
 ACCEPT_KEYWORDS="~amd64"
 ACCEPT_LICENSE="*"
